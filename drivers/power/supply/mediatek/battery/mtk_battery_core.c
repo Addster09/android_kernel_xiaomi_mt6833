@@ -714,8 +714,9 @@ void fg_custom_init_from_header(void)
 	fg_cust_data.versionID1 = FG_DAEMON_CMD_FROM_USER_NUMBER;
 	fg_cust_data.versionID2 = sizeof(fg_cust_data);
 	fg_cust_data.versionID3 = FG_KERNEL_CMD_FROM_USER_NUMBER;
-	fg_cust_data.fg_get_max = FG_GET_MAX;
-	fg_cust_data.fg_set_max = FG_SET_DATA_MAX;
+	fg_cust_data.unit_multiple = 1;
+	fg_cust_data.dynamic_cv_factor = 100;	/* mV */
+	fg_cust_data.charger_ieoc = 150;	/* mA */
 
 	if (gm.gdev != NULL) {
 		fg_cust_data.hardwareVersion = gauge_get_hw_version();
@@ -2921,125 +2922,127 @@ void fg_drv_thread_hrtimer_init(void)
 	hrtimer_start(&gm.fg_hrtimer, ktime, HRTIMER_MODE_REL);
 }
 
-void fg_daemon_send_data(
-	char *rcv,
-	char *ret)
+static struct fgd_version_control fg_version;
+static int fg_version_mismatch;
+
+/* idx/size must stay inside both the chunk buffer and the object */
+static bool fg_chunk_ok(const struct fgd_cmd_param_t_6 *p, size_t len)
 {
+	return p->size <= sizeof(p->input) && p->idx <= len &&
+		p->size <= len - p->idx;
+}
+
+void fg_daemon_send_data(struct fgd_nl_msg_t *msg,
+	struct fgd_nl_msg_t *ret_msg)
+{
+	const size_t hdr = offsetof(struct fgd_cmd_param_t_6, input);
 	struct fgd_cmd_param_t_6 *prcv;
 	struct fgd_cmd_param_t_6 *pret;
+	char *ptr;
+	size_t len;
 
-	prcv = (struct fgd_cmd_param_t_6 *)rcv;
-	pret = (struct fgd_cmd_param_t_6 *)ret;
+	prcv = (struct fgd_cmd_param_t_6 *)msg->fgd_data;
+	pret = (struct fgd_cmd_param_t_6 *)ret_msg->fgd_data;
 
-	bm_trace("%s type:%d, tsize:%d size:%d idx:%d\n",
-		__func__,
-		prcv->type,
-		prcv->total_size,
-		prcv->size,
-		prcv->idx);
+	if (msg->fgd_data_len < hdr)
+		return;
 
-		pret->type = prcv->type;
-		pret->total_size = prcv->total_size;
-		pret->size = prcv->size;
-		pret->idx = prcv->idx;
+	bm_trace("%s cmd:%d, tsize:%d size:%d idx:%d\n",
+		__func__, msg->fgd_cmd,
+		prcv->total_size, prcv->size, prcv->idx);
 
+	pret->total_size = prcv->total_size;
+	pret->size = prcv->size;
+	pret->idx = prcv->idx;
 
-	switch (prcv->type) {
-	case FGD_CMD_PARAM_T_CUSTOM:
-		{
-			char *ptr;
-
-			if (sizeof(struct fgd_cmd_param_t_custom)
-				!= prcv->total_size) {
-				bm_err("size is different %d %d\n",
-				(int)sizeof(
-				struct fgd_cmd_param_t_custom),
-				prcv->total_size);
-			}
-
-			ptr = (char *)&gm.fg_data;
-			memcpy(&ptr[prcv->idx],
-				prcv->input,
-				prcv->size);
-
-			bm_debug(
-				"FG_DATA_TYPE_TABLE type:%d size:%d %d idx:%d\n",
-				prcv->type,
-				prcv->total_size,
-				prcv->size,
-				prcv->idx);
-		}
-		break;
-	default:
-		bm_err("bad %s 0x%x\n",
-			__func__, prcv->type);
-		break;
-
+	if (msg->fgd_cmd == FG_DAEMON_CMD_SEND_VERSION_CONTROL) {
+		ptr = (char *)&fg_version;
+		len = sizeof(fg_version);
+	} else {
+		ptr = (char *)&gm.fg_data;
+		len = sizeof(gm.fg_data);
 	}
 
+	if (prcv->total_size != len)
+		bm_err("%s cmd:%d size is different %d %d\n",
+			__func__, msg->fgd_cmd, (int)len, prcv->total_size);
+
+	if (!fg_chunk_ok(prcv, len) || prcv->size > msg->fgd_data_len - hdr) {
+		bm_err("%s cmd:%d reject size:%d idx:%d\n",
+			__func__, msg->fgd_cmd, prcv->size, prcv->idx);
+		return;
+	}
+
+	memcpy(ptr + prcv->idx, prcv->input, prcv->size);
+
+	if (msg->fgd_cmd == FG_DAEMON_CMD_SEND_VERSION_CONTROL) {
+		fg_version_mismatch =
+			fg_version.daemon_cmds !=
+				FG_DAEMON_CMD_FROM_USER_NUMBER ||
+			fg_version.kernel_cmds !=
+				FG_KERNEL_CMD_FROM_USER_NUMBER ||
+			fg_version.custom_data_len !=
+				sizeof(struct fuel_gauge_custom_data) ||
+			fg_version.custom_table_len !=
+				sizeof(struct fuel_gauge_table_custom_data);
+		if (fg_version_mismatch)
+			bm_err("%s version mismatch %d %d %d %d\n", __func__,
+				fg_version.daemon_cmds, fg_version.kernel_cmds,
+				fg_version.custom_data_len,
+				fg_version.custom_table_len);
+	}
 }
 
 
-void fg_daemon_get_data(
-	char *rcv,
-	char *ret)
+void fg_daemon_get_data(struct fgd_nl_msg_t *msg,
+	struct fgd_nl_msg_t *ret_msg)
 {
 	struct fgd_cmd_param_t_6 *prcv;
 	struct fgd_cmd_param_t_6 *pret;
+	const char *ptr;
+	size_t len;
 
-	prcv = (struct fgd_cmd_param_t_6 *)rcv;
-	pret = (struct fgd_cmd_param_t_6 *)ret;
+	prcv = (struct fgd_cmd_param_t_6 *)msg->fgd_data;
+	pret = (struct fgd_cmd_param_t_6 *)ret_msg->fgd_data;
 
+	if (msg->fgd_data_len < offsetof(struct fgd_cmd_param_t_6, input))
+		return;
 
-	bm_err("%s type:%d, tsize:%d size:%d idx:%d\n",
-		__func__,
-		prcv->type,
-		prcv->total_size,
-		prcv->size,
-		prcv->idx);
+	bm_trace("%s cmd:%d, tsize:%d size:%d idx:%d\n",
+		__func__, msg->fgd_cmd,
+		prcv->total_size, prcv->size, prcv->idx);
 
-		pret->type = prcv->type;
-		pret->total_size = prcv->total_size;
-		pret->size = prcv->size;
-		pret->idx = prcv->idx;
+	pret->total_size = prcv->total_size;
+	pret->size = prcv->size;
+	pret->idx = prcv->idx;
+	ret_msg->fgd_data_len = sizeof(*pret);
 
-
-	switch (prcv->type) {
-	case FUEL_GAUGE_TABLE_CUSTOM_DATA:
-		{
-			char *ptr;
-
-			if (sizeof(struct fuel_gauge_table_custom_data)
-				!= prcv->total_size) {
-				bm_err("size is different %d %d\n",
-				(int)sizeof(
-				struct fuel_gauge_table_custom_data),
-				prcv->total_size);
-			}
-
-			ptr = (char *)&fg_table_cust_data;
-			memcpy(pret->input, &ptr[prcv->idx], pret->size);
-			bm_debug(
-				"FG_DATA_TYPE_TABLE type:%d size:%d %d idx:%d\n",
-				prcv->type,
-				prcv->total_size,
-				prcv->size,
-				prcv->idx);
-
-		}
-		break;
-	default:
-		bm_err("bad %s 0x%x\n",
-			__func__, prcv->type);
-		break;
-
+	if (msg->fgd_cmd == FG_DAEMON_CMD_GET_CUSTOM_SETTING) {
+		ptr = (const char *)&fg_cust_data;
+		len = sizeof(fg_cust_data);
+	} else {
+		ptr = (const char *)&fg_table_cust_data;
+		len = sizeof(fg_table_cust_data);
 	}
 
+	if (prcv->total_size != len)
+		bm_err("%s cmd:%d size is different %d %d\n",
+			__func__, msg->fgd_cmd, (int)len, prcv->total_size);
+
+	if (!fg_chunk_ok(prcv, len)) {
+		bm_err("%s cmd:%d reject size:%d idx:%d\n",
+			__func__, msg->fgd_cmd, prcv->size, prcv->idx);
+		/* the daemon copies "size" bytes of the reply */
+		pret->size = 0;
+		return;
+	}
+
+	memcpy(pret->input, ptr + prcv->idx, prcv->size);
 }
 
 void fg_cmd_check(struct fgd_nl_msg_t *msg)
 {
-	while (msg->fgd_subcmd == 0 &&
+	if (msg->fgd_subcmd == 0 &&
 		msg->fgd_subcmd_para1 != FGD_NL_MSG_T_HDR_LEN) {
 		bm_err("fuel gauge version cmd:%d %d error %d != %d\n",
 			msg->fgd_cmd,
@@ -3047,8 +3050,6 @@ void fg_cmd_check(struct fgd_nl_msg_t *msg)
 			FGD_NL_MSG_T_HDR_LEN,
 			msg->fgd_subcmd_para1);
 		msleep(5000);
-		if (gm.fix_coverity == 1)
-			return;
 	}
 }
 
@@ -3305,12 +3306,97 @@ void fg_daemon_comm_INT_data(char *rcv, char *ret)
 
 }
 
+/*
+ * Single-int commands implemented by fg_daemon_comm_INT_data().
+ * 0 (not listed) is FG_GET_NORETURN, i.e. not one of them.
+ */
+static const int fg_int_cmd_type[FG_DAEMON_CMD_FROM_USER_NUMBER] = {
+	[FG_DAEMON_CMD_GET_SHUTDOWN_CAR] = FG_GET_SHUTDOWN_CAR,
+	[FG_DAEMON_CMD_GET_NCAR] = FG_GET_NCAR,
+	[FG_DAEMON_CMD_GET_CURR_1] = FG_GET_CURR_1,
+	[FG_DAEMON_CMD_GET_CURR_2] = FG_GET_CURR_2,
+	[FG_DAEMON_CMD_GET_REFRESH] = FG_GET_REFRESH,
+	[FG_DAEMON_CMD_GET_IS_AGING_RESET] = FG_GET_IS_AGING_RESET,
+	[FG_DAEMON_CMD_SET_SOC] = FG_SET_SOC,
+	[FG_DAEMON_CMD_SET_C_D0_SOC] = FG_SET_C_D0_SOC,
+	[FG_DAEMON_CMD_SET_V_D0_SOC] = FG_SET_V_D0_SOC,
+	[FG_DAEMON_CMD_SET_C_SOC] = FG_SET_C_SOC,
+	[FG_DAEMON_CMD_SET_V_SOC] = FG_SET_V_SOC,
+	[FG_DAEMON_CMD_SET_QMAX_T_AGING] = FG_SET_QMAX_T_AGING,
+	[FG_DAEMON_CMD_SET_SAVED_CAR] = FG_SET_SAVED_CAR,
+	[FG_DAEMON_CMD_SET_AGING_FACTOR] = FG_SET_AGING_FACTOR,
+	[FG_DAEMON_CMD_SET_QMAX] = FG_SET_QMAX,
+	[FG_DAEMON_CMD_SET_BAT_CYCLES] = FG_SET_BAT_CYCLES,
+	[FG_DAEMON_CMD_SET_NCAR] = FG_SET_NCAR,
+	[FG_DAEMON_CMD_SET_OCV_MAH] = FG_SET_OCV_mah,
+	[FG_DAEMON_CMD_SET_OCV_VTEMP] = FG_SET_OCV_Vtemp,
+	[FG_DAEMON_CMD_SET_OCV_SOC] = FG_SET_OCV_SOC,
+	[FG_DAEMON_CMD_SET_CON0_SOFF_VALID] = FG_SET_CON0_SOFF_VALID,
+	[FG_DAEMON_CMD_GET_SOC_DECIMAL_RATE] = FG_GET_SOC_DECIMAL_RATE,
+	[FG_DAEMON_CMD_GET_DIFF_SOC_SET] = FG_GET_DIFF_SOC_SET,
+	[FG_DAEMON_CMD_GET_IS_FORCE_FULL] = FG_GET_IS_FORCE_FULL,
+	[FG_DAEMON_CMD_GET_ZCV_INTR_CURR] = FG_GET_ZCV_INTR_CURR,
+	[FG_DAEMON_CMD_GET_CHARGE_POWER_SEL] = FG_GET_CHARGE_POWER_SEL,
+};
+
+static void fg_daemon_comm_INT_cmd(struct fgd_nl_msg_t *msg,
+	struct fgd_nl_msg_t *ret_msg)
+{
+	struct fgd_cmd_param_t_7 in = { 0 }, out = { 0 };
+
+	if (msg->fgd_data_len < sizeof(in.input))
+		return;
+
+	/*
+	 * The message carries one int, not a struct fgd_cmd_param_t_7: work on
+	 * local copies. msg and ret_msg are the same buffer in recovery mode.
+	 */
+	in.type = fg_int_cmd_type[msg->fgd_cmd];
+	memcpy(&in.input, msg->fgd_data, sizeof(in.input));
+	fg_daemon_comm_INT_data((char *)&in, (char *)&out);
+
+	switch (msg->fgd_cmd) {
+	case FG_DAEMON_CMD_GET_NCAR:
+	case FG_DAEMON_CMD_GET_CURR_1:
+	case FG_DAEMON_CMD_GET_CURR_2:
+	case FG_DAEMON_CMD_GET_IS_AGING_RESET:
+		/*
+		 * The gold kernel returns no data and the daemon reads 0.
+		 * Send the 0, else a notify arriving first is read instead.
+		 */
+		out.output = 0;
+		break;
+	case FG_DAEMON_CMD_GET_SHUTDOWN_CAR:
+		if (abs(out.output) > 1000)
+			out.output = 0;
+		break;
+	case FG_DAEMON_CMD_GET_SOC_DECIMAL_RATE:
+	case FG_DAEMON_CMD_GET_DIFF_SOC_SET:
+	case FG_DAEMON_CMD_GET_IS_FORCE_FULL:
+	case FG_DAEMON_CMD_GET_ZCV_INTR_CURR:
+	case FG_DAEMON_CMD_GET_CHARGE_POWER_SEL:
+		break;
+	default:	/* setters */
+		return;
+	}
+
+	memcpy(ret_msg->fgd_data, &out.output, sizeof(out.output));
+	ret_msg->fgd_data_len = sizeof(out.output);
+}
+
 void bmd_ctrl_cmd_from_user(void *nl_data, struct fgd_nl_msg_t *ret_msg)
 {
 	struct fgd_nl_msg_t *msg;
 	static int ptim_vbat, ptim_i;
 
+	/* wire format of the gold 64-bit libfgauge_gm30.so */
+	BUILD_BUG_ON(offsetof(struct fgd_nl_msg_t, fgd_data) !=
+		FGD_NL_MSG_T_HDR_LEN);
+	BUILD_BUG_ON(sizeof(struct fuel_gauge_custom_data) != 776);
+	BUILD_BUG_ON(sizeof(struct fuel_gauge_table_custom_data) != 39020);
+
 	msg = nl_data;
+	ret_msg->nl_cmd = msg->nl_cmd;
 	ret_msg->fgd_cmd = msg->fgd_cmd;
 
 	switch (msg->fgd_cmd) {
@@ -3552,20 +3638,27 @@ void bmd_ctrl_cmd_from_user(void *nl_data, struct fgd_nl_msg_t *ret_msg)
 			gauge_reset_hw();
 		}
 		break;
-	case FG_DAEMON_CMD_SEND_DATA:
+	case FG_DAEMON_CMD_SEND_CUSTOM_TABLE:
+	case FG_DAEMON_CMD_SEND_VERSION_CONTROL:
 		{
-			fg_daemon_send_data(&msg->fgd_data[0],
-				&ret_msg->fgd_data[0]);
+			fg_daemon_send_data(msg, ret_msg);
 		}
 		break;
 
-	case FG_DAEMON_CMD_GET_DATA:
+	case FG_DAEMON_CMD_GET_VERSION_CONTROL:
+		{
+			/* non-zero makes the daemon sleep forever */
+			memcpy(ret_msg->fgd_data, &fg_version_mismatch,
+				sizeof(fg_version_mismatch));
+			ret_msg->fgd_data_len += sizeof(fg_version_mismatch);
+		}
+		break;
+
+	case FG_DAEMON_CMD_GET_CUSTOM_SETTING:
+	case FG_DAEMON_CMD_GET_CUSTOM_TABLE:
 		{
 			fg_cmd_check(msg);
-			fg_daemon_get_data(&msg->fgd_data[0],
-				&ret_msg->fgd_data[0]);
-			ret_msg->fgd_data_len =
-				sizeof(struct fgd_cmd_param_t_6);
+			fg_daemon_get_data(msg, ret_msg);
 		}
 		break;
 	case FG_DAEMON_CMD_COMMUNICATION_INT:
@@ -3577,23 +3670,6 @@ void bmd_ctrl_cmd_from_user(void *nl_data, struct fgd_nl_msg_t *ret_msg)
 		}
 		break;
 
-	case FG_DAEMON_CMD_GET_CUSTOM_SETTING:
-		{
-			fg_cmd_check(msg);
-			bm_err("[fr] data len:%d custom data length = %d\n",
-				(int)sizeof(fg_cust_data),
-				ret_msg->fgd_data_len);
-
-			memcpy(ret_msg->fgd_data,
-				&fg_cust_data, sizeof(fg_cust_data));
-			ret_msg->fgd_data_len += sizeof(fg_cust_data);
-
-
-			bm_debug("[fr] data len:%d custom data length = %d\n",
-				(int)sizeof(fg_cust_data),
-				ret_msg->fgd_data_len);
-		}
-		break;
 	case FG_DAEMON_CMD_GET_BH_DATA:
 		{
 			ret_msg->fgd_data_len += sizeof(struct ag_center_data_st);
@@ -4503,7 +4579,7 @@ void bmd_ctrl_cmd_from_user(void *nl_data, struct fgd_nl_msg_t *ret_msg)
 	case FG_DAEMON_CMD_PRINT_LOG:
 	{
 		fg_cmd_check(msg);
-		bm_err("%s", &msg->fgd_data[0]);
+		bm_err("%.*s", (int)msg->fgd_data_len, &msg->fgd_data[0]);
 	}
 	break;
 
@@ -4511,12 +4587,14 @@ void bmd_ctrl_cmd_from_user(void *nl_data, struct fgd_nl_msg_t *ret_msg)
 	{
 		gm.proc_subcmd = msg->fgd_subcmd;
 		gm.proc_subcmd_para1 = msg->fgd_subcmd_para1;
-		memset(gm.proc_log, 0, 4096);
-		strncpy(gm.proc_log, &msg->fgd_data[0],
-			strlen(&msg->fgd_data[0]));
+		memset(gm.proc_log, 0, sizeof(gm.proc_log));
+		memcpy(gm.proc_log, &msg->fgd_data[0],
+			strnlen(&msg->fgd_data[0],
+				min_t(size_t, msg->fgd_data_len,
+					sizeof(gm.proc_log) - 1)));
 		bm_err("[fr] FG_DAEMON_CMD_DUMP_LOG %d %d %d\n",
 			msg->fgd_subcmd, msg->fgd_subcmd_para1,
-			(int)strlen(&msg->fgd_data[0]));
+			(int)strlen(gm.proc_log));
 	}
 	break;
 
@@ -4633,10 +4711,21 @@ void bmd_ctrl_cmd_from_user(void *nl_data, struct fgd_nl_msg_t *ret_msg)
 
 	case FG_DAEMON_CMD_SET_BATTERY_CAPACITY:
 	{
-		struct fgd_cmd_param_t_8 param;
+		struct fgd_cmd_param_t_6 *prcv =
+			(struct fgd_cmd_param_t_6 *)msg->fgd_data;
+		struct {
+			int size;
+			int data[12];
+		} param;	/* head of struct fgd_cmd_param_t_8 */
 
-		memcpy(&param, &msg->fgd_data[0],
-			sizeof(struct fgd_cmd_param_t_8));
+		/* all values used here are in the first chunk */
+		if (msg->fgd_data_len <
+			offsetof(struct fgd_cmd_param_t_6, input) +
+			sizeof(param) ||
+			prcv->idx != 0 || prcv->size < sizeof(param))
+			break;
+
+		memcpy(&param, prcv->input, sizeof(param));
 
 		if (param.data[10] != 0 && param.data[11] != 0) {
 			gm.show_ag = param.data[10];
@@ -4662,6 +4751,11 @@ void bmd_ctrl_cmd_from_user(void *nl_data, struct fgd_nl_msg_t *ret_msg)
 	break;
 
 	default:
+		if (msg->fgd_cmd < ARRAY_SIZE(fg_int_cmd_type) &&
+			fg_int_cmd_type[msg->fgd_cmd]) {
+			fg_daemon_comm_INT_cmd(msg, ret_msg);
+			break;
+		}
 		bm_err("bad FG_DAEMON_CTRL_CMD_FROM_USER 0x%x\n", msg->fgd_cmd);
 		break;
 	}			/* switch() */
