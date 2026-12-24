@@ -30,7 +30,7 @@
 /* ============================================================ */
 /* Define Macro Value */
 /* ============================================================ */
-#define FGD_NL_MSG_T_HDR_LEN 28
+#define FGD_NL_MSG_T_HDR_LEN 32
 #define FGD_NL_MAGIC 2015060303
 #define FGD_NL_MSG_MAX_LEN 9200
 
@@ -127,7 +127,11 @@ enum Fg_daemon_cmds {
 	FG_DAEMON_CMD_PRINT_LOG,
 	FG_DAEMON_CMD_SET_DAEMON_PID,
 	FG_DAEMON_CMD_GET_CUSTOM_SETTING,
-	FG_DAEMON_CMD_GET_DATA,
+	FG_DAEMON_CMD_GET_CUSTOM_TABLE,
+	FG_DAEMON_CMD_SEND_CUSTOM_TABLE,
+	FG_DAEMON_CMD_SEND_VERSION_CONTROL,
+	FG_DAEMON_CMD_GET_VERSION_CONTROL,
+
 	FG_DAEMON_CMD_IS_BAT_EXIST,
 	FG_DAEMON_CMD_GET_INIT_FLAG,
 	FG_DAEMON_CMD_SET_INIT_FLAG,
@@ -208,7 +212,35 @@ enum Fg_daemon_cmds {
 	FG_DAEMON_CMD_GET_VBAT,
 	FG_DAEMON_CMD_GET_DISABLE_NAFG,
 	FG_DAEMON_CMD_DUMP_LOG,
-	FG_DAEMON_CMD_SEND_DATA,
+
+	FG_DAEMON_CMD_GET_SHUTDOWN_CAR,
+	FG_DAEMON_CMD_GET_NCAR,
+	FG_DAEMON_CMD_GET_CURR_1,
+	FG_DAEMON_CMD_GET_CURR_2,
+	FG_DAEMON_CMD_GET_REFRESH,
+	FG_DAEMON_CMD_GET_IS_AGING_RESET,
+	FG_DAEMON_CMD_SET_SOC,
+	FG_DAEMON_CMD_SET_C_D0_SOC,
+	FG_DAEMON_CMD_SET_V_D0_SOC,
+	FG_DAEMON_CMD_SET_C_SOC,
+	FG_DAEMON_CMD_SET_V_SOC,
+	FG_DAEMON_CMD_SET_QMAX_T_AGING,
+	FG_DAEMON_CMD_SET_SAVED_CAR,
+	FG_DAEMON_CMD_SET_AGING_FACTOR,
+	FG_DAEMON_CMD_SET_QMAX,
+	FG_DAEMON_CMD_SET_BAT_CYCLES,
+	FG_DAEMON_CMD_SET_NCAR,
+	FG_DAEMON_CMD_SET_OCV_MAH,
+	FG_DAEMON_CMD_SET_OCV_VTEMP,
+	FG_DAEMON_CMD_SET_OCV_SOC,
+	FG_DAEMON_CMD_SET_CON0_SOFF_VALID,
+	FG_DAEMON_CMD_SET_AGING_INFO,
+	FG_DAEMON_CMD_GET_SOC_DECIMAL_RATE,
+	FG_DAEMON_CMD_GET_DIFF_SOC_SET,
+	FG_DAEMON_CMD_SET_ZCV_INTR_EN,
+	FG_DAEMON_CMD_GET_IS_FORCE_FULL,
+	FG_DAEMON_CMD_GET_ZCV_INTR_CURR,
+	FG_DAEMON_CMD_GET_CHARGE_POWER_SEL,
 	FG_DAEMON_CMD_COMMUNICATION_INT,
 	FG_DAEMON_CMD_SET_BATTERY_CAPACITY,
 	FG_DAEMON_CMD_GET_BH_DATA,
@@ -234,6 +266,7 @@ enum Fg_kernel_cmds {
 	FG_KERNEL_CMD_CHG_DECIMAL_RATE,
 	FG_KERNEL_CMD_FORCE_BAT_TEMP,
 	FG_KERNEL_CMD_SEND_BH_DATA,
+	FG_KERNEL_CMD_GET_DYNAMIC_CV,
 
 	FG_KERNEL_CMD_FROM_USER_NUMBER
 
@@ -271,26 +304,19 @@ enum Fg_interrupt_flags {
 };
 
 struct fgd_nl_msg_t {
+	unsigned int nl_cmd;
 	unsigned int fgd_cmd;
+	unsigned int fgd_cmd_hash;
 	unsigned int fgd_subcmd;
 	unsigned int fgd_subcmd_para1;
-	unsigned int fgd_subcmd_para2;
 	unsigned int fgd_data_len;
 	unsigned int fgd_ret_data_len;
 	unsigned int identity;
 	char fgd_data[FGD_NL_MSG_MAX_LEN];
 };
 
-/* get data type */
-enum Fg_data_type {
-	FUEL_GAUGE_TABLE_CUSTOM_DATA,
-	FGD_CMD_PARAM_T_CUSTOM,
-
-	FG_DATA_TYPE_NUMBER
-};
-
+/* chunked transfer, the command number selects the object */
 struct fgd_cmd_param_t_6 {
-	unsigned int type;
 	unsigned int total_size;
 	unsigned int size;
 	unsigned int idx;
@@ -343,13 +369,20 @@ enum daemon_cmd_int_data {
 	FG_SET_DATA_MAX,
 };
 
+/* payload of FG_DAEMON_CMD_SEND_VERSION_CONTROL */
+struct fgd_version_control {
+	int android_version;
+	int daemon_cmds;
+	int kernel_cmds;
+	int custom_data_len;
+	int custom_table_len;
+};
+
 struct fuel_gauge_custom_data {
 
 	int versionID1;
 	int versionID2;
 	int versionID3;
-	int fg_get_max;
-	int fg_set_max;
 	int hardwareVersion;
 
 	int low_temp_mode;
@@ -377,9 +410,15 @@ struct fuel_gauge_custom_data {
 	int car_tune_value;
 	int fg_meter_resistance;
 	int com_fg_meter_resistance;
+	int curr_measure_20a;
+	int unit_multiple;
 	int r_fg_value;
 	int com_r_fg_value;
 	int mtk_chr_exist;
+
+	/* Dynamic cv */
+	int dynamic_cv_factor;
+	int charger_ieoc;
 
 	/* Aging Compensation 1*/
 	int aging_one_en;
@@ -583,6 +622,7 @@ struct fuel_gauge_custom_data {
 	int max_aging_data;
 	int max_fast_data;
 	int fast_data_threshold_score;
+	int min_uisoc_at_kpoc;
 
 	/* log_level */
 	int daemon_log_level;

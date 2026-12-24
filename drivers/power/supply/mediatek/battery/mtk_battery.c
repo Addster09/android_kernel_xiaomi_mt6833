@@ -2047,6 +2047,8 @@ static void nl_data_handler(struct sk_buff *skb)
 	void *data;
 	struct nlmsghdr *nlh;
 	struct fgd_nl_msg_t *fgd_msg, *fgd_ret_msg;
+	u32 short_msg[(FGD_NL_MSG_T_HDR_LEN +
+		sizeof(struct fgd_cmd_param_t_7)) / sizeof(u32)] = { 0 };
 	int size = 0;
 
 	nlh = (struct nlmsghdr *)skb->data;
@@ -2061,6 +2063,11 @@ static void nl_data_handler(struct sk_buff *skb)
 	if (IS_ENABLED(CONFIG_POWER_EXT) || gm.disable_mtkbattery ||
 		IS_ENABLED(CONFIG_MTK_DISABLE_GAUGE)) {
 		bm_err("GM3 disable, nl handler rev data\n");
+		return;
+	}
+
+	if (skb->len < NLMSG_HDRLEN + FGD_NL_MSG_T_HDR_LEN) {
+		bm_err("[FGERR]short MTKFG netlink packet %u\n", skb->len);
 		return;
 	}
 
@@ -2080,7 +2087,17 @@ static void nl_data_handler(struct sk_buff *skb)
 		return;
 	}
 
-	size = fgd_msg->fgd_ret_data_len + FGD_NL_MSG_T_HDR_LEN;
+	if (fgd_msg->fgd_data_len >
+		skb->len - NLMSG_HDRLEN - FGD_NL_MSG_T_HDR_LEN ||
+		fgd_msg->fgd_ret_data_len > FGD_NL_MSG_MAX_LEN) {
+		bm_err("[FGERR]bad MTKFG netlink length %u %u\n",
+			fgd_msg->fgd_data_len, fgd_msg->fgd_ret_data_len);
+		return;
+	}
+
+	/* a chunk reply must fit whatever length the sender asked for */
+	size = max_t(u32, fgd_msg->fgd_ret_data_len,
+		sizeof(struct fgd_cmd_param_t_6)) + FGD_NL_MSG_T_HDR_LEN;
 
 	if (size > (PAGE_SIZE << 1))
 		fgd_ret_msg = vmalloc(size);
@@ -2100,6 +2117,13 @@ static void nl_data_handler(struct sk_buff *skb)
 	}
 
 	memset(fgd_ret_msg, 0, size);
+
+	/* zero-fill short messages: handlers read fixed-size arguments */
+	if (fgd_msg->fgd_data_len < sizeof(struct fgd_cmd_param_t_7)) {
+		memcpy(short_msg, data,
+			FGD_NL_MSG_T_HDR_LEN + fgd_msg->fgd_data_len);
+		data = short_msg;
+	}
 
 	bmd_ctrl_cmd_from_user(data, fgd_ret_msg);
 	nl_send_to_user(pid, seq, fgd_ret_msg);
@@ -2387,11 +2411,6 @@ void exec_BAT_EC(int cmd, int param)
 		{
 			/* force interrupt trigger */
 			switch (param) {
-			case 1:
-				{
-					wakeup_fg_algo(FG_INTR_TIMER_UPDATE);
-				}
-				break;
 			case 4096:
 				{
 					wakeup_fg_algo(FG_INTR_NAG_C_DLTV);
