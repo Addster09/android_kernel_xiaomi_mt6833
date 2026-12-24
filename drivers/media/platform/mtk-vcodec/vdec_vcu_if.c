@@ -64,11 +64,15 @@ static void handle_query_cap_ack_msg(struct vdec_vcu_ipi_query_cap_ack *msg)
 		size = sizeof(struct mtk_video_fmt);
 		memcpy((void *)msg->ap_data_addr, data,
 			 size * MTK_MAX_DEC_CODECS_SUPPORT);
+		mtk_vcodec_fix_fourcc((void *)msg->ap_data_addr, size,
+			MTK_MAX_DEC_CODECS_SUPPORT);
 		break;
 	case GET_PARAM_CAPABILITY_FRAME_SIZES:
 		size = sizeof(struct mtk_codec_framesizes);
 		memcpy((void *)msg->ap_data_addr, data,
 			size * MTK_MAX_DEC_CODECS_SUPPORT);
+		mtk_vcodec_fix_fourcc((void *)msg->ap_data_addr, size,
+			MTK_MAX_DEC_CODECS_SUPPORT);
 		break;
 	default:
 		break;

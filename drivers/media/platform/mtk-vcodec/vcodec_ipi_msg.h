@@ -58,6 +58,18 @@ struct mtk_codec_framesizes {
 };
 
 
+/*
+ * vpud names HEVC 'H265' in its capability tables, userspace knows it as
+ * 'HEVC'. Both table types start with the fourcc.
+ */
+static inline void mtk_vcodec_fix_fourcc(void *table, size_t stride,
+	unsigned int count)
+{
+	for (; count; count--, table += stride)
+		if (*(__u32 *)table == v4l2_fourcc('H', '2', '6', '5'))
+			*(__u32 *)table = V4L2_PIX_FMT_H265;
+}
+
 struct mtk_color_desc {
 	__u32	color_primaries;
 	__u32	transform_character;
