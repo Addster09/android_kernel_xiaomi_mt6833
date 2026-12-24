@@ -4265,6 +4265,20 @@ got_pg:
 	return page;
 }
 
+#ifdef CONFIG_ZONE_MOVABLE_CMA
+/*
+ * ZONE_MOVABLE is normally left to the slowpath, which is only reached once
+ * the other zones are below their low watermark. lmkd does not count free CMA
+ * pages, so it starts killing at that same point and the zone stays unused.
+ * Let the fastpath use it while it holds more than half of the free memory.
+ */
+static inline bool zmc_holds_most_free(void)
+{
+	return global_zone_page_state(NR_FREE_CMA_PAGES) >
+		global_zone_page_state(NR_FREE_PAGES) / 2;
+}
+#endif
+
 static inline bool prepare_alloc_pages(gfp_t gfp_mask, unsigned int order,
 		int preferred_nid, nodemask_t *nodemask,
 		struct alloc_context *ac, gfp_t *alloc_mask,
@@ -4276,8 +4290,8 @@ static inline bool prepare_alloc_pages(gfp_t gfp_mask, unsigned int order,
 	ac->migratetype = gfpflags_to_migratetype(gfp_mask);
 
 #ifdef CONFIG_ZONE_MOVABLE_CMA
-	/* No fast allocation gets into ZONE_MOVABLE */
-	if (ac->high_zoneidx == ZONE_MOVABLE)
+	/* No fast allocation gets into ZONE_MOVABLE unless it is mostly free */
+	if (ac->high_zoneidx == ZONE_MOVABLE && !zmc_holds_most_free())
 		ac->high_zoneidx -= 1;
 #endif
 
